@@ -4,6 +4,24 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+use axum::{
+    body::Body,
+    extract::{Path as AxumPath, State as AxumState},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::Response,
+    routing::get,
+    Router,
+};
+#[cfg(target_os = "linux")]
+use std::{collections::HashMap, sync::{Arc, RwLock}};
+#[cfg(target_os = "linux")]
+use tokio::{fs::File, io::{AsyncReadExt, AsyncSeekExt, SeekFrom}};
+#[cfg(target_os = "linux")]
+use tokio_util::io::ReaderStream;
+#[cfg(target_os = "linux")]
+use uuid::Uuid;
+
 const CLIENT_ID: &str   = "dd68d34cdb834f63a404faa8f75bb0af";
 const REDIRECT_URI: &str = "spotify-cover-art://auth";
 const VIDEO_EXTS: &[&str] = &["mp4", "webm", "mov", "mkv"];
@@ -25,6 +43,207 @@ struct AppState {
     auth_state:    Mutex<Option<String>>,
     code_verifier: Mutex<Option<String>>,
     widget_mode_active: AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct LocalVideoServer {
+    base_url: String,
+    registry: Arc<RwLock<LocalVideoRegistry>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LocalVideoRegistry {
+    paths: HashMap<PathBuf, String>,
+    tokens: HashMap<String, PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl LocalVideoServer {
+    fn register(&self, path: PathBuf) -> Result<String, String> {
+        let mut registry = self.registry.write().map_err(|error| error.to_string())?;
+        let token = if let Some(token) = registry.paths.get(&path) {
+            token.clone()
+        } else {
+            let token = Uuid::new_v4().simple().to_string();
+            registry.paths.insert(path.clone(), token.clone());
+            registry.tokens.insert(token.clone(), path);
+            token
+        };
+        Ok(format!("{}/video/{}", self.base_url, token))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_local_video_server() -> std::io::Result<LocalVideoServer> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let address = listener.local_addr()?;
+    let server = LocalVideoServer {
+        base_url: format!("http://127.0.0.1:{}", address.port()),
+        registry: Arc::new(RwLock::new(LocalVideoRegistry::default())),
+    };
+    let router = Router::new()
+        .route("/video/{token}", get(serve_local_video))
+        .with_state(server.clone());
+
+    tauri::async_runtime::spawn(async move {
+        let listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("Failed to start local video server: {error}");
+                return;
+            }
+        };
+        if let Err(error) = axum::serve(listener, router).await {
+            eprintln!("Local video server failed: {error}");
+        }
+    });
+
+    Ok(server)
+}
+
+#[cfg(target_os = "linux")]
+async fn serve_local_video(
+    AxumState(server): AxumState<LocalVideoServer>,
+    AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let path = match server.registry.read() {
+        Ok(registry) => registry.tokens.get(&token).cloned(),
+        Err(error) => {
+            eprintln!("Failed to read local video registry: {error}");
+            return local_video_error(StatusCode::INTERNAL_SERVER_ERROR, None);
+        }
+    };
+    let Some(path) = path else {
+        return local_video_error(StatusCode::NOT_FOUND, None);
+    };
+    let mut file = match File::open(&path).await {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("Failed to open local video {}: {error}", path.display());
+            return local_video_error(StatusCode::NOT_FOUND, None);
+        }
+    };
+    let size = match file.metadata().await {
+        Ok(metadata) => metadata.len(),
+        Err(error) => {
+            eprintln!("Failed to read local video metadata {}: {error}", path.display());
+            return local_video_error(StatusCode::INTERNAL_SERVER_ERROR, None);
+        }
+    };
+    let range = match headers.get(header::RANGE) {
+        Some(value) => match value.to_str() {
+            Ok(value) => Some(value),
+            Err(error) => {
+                eprintln!("Invalid Range header for local video: {error}");
+                return local_video_error(StatusCode::RANGE_NOT_SATISFIABLE, Some(size));
+            }
+        },
+        None => None,
+    };
+    let (start, length, status) = match range {
+        Some(value) => match parse_byte_range(value, size) {
+            Some((start, length)) => (start, length, StatusCode::PARTIAL_CONTENT),
+            None => return local_video_error(StatusCode::RANGE_NOT_SATISFIABLE, Some(size)),
+        },
+        None => (0, size, StatusCode::OK),
+    };
+    if let Err(error) = file.seek(SeekFrom::Start(start)).await {
+        eprintln!("Failed to seek local video {}: {error}", path.display());
+        return local_video_error(StatusCode::INTERNAL_SERVER_ERROR, None);
+    }
+
+    let extension = path.extension().and_then(|extension| extension.to_str())
+        .unwrap_or_default().to_ascii_lowercase();
+    let content_type = match extension.as_str() {
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        _ => "application/octet-stream",
+    };
+    let content_length = match HeaderValue::from_str(&length.to_string()) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Invalid Content-Length for local video response: {error}");
+            return local_video_error(StatusCode::INTERNAL_SERVER_ERROR, None);
+        }
+    };
+    let content_range = if status == StatusCode::PARTIAL_CONTENT {
+        match HeaderValue::from_str(&format!("bytes {}-{}/{size}", start, start + length - 1)) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                eprintln!("Invalid Content-Range for local video response: {error}");
+                return local_video_error(StatusCode::INTERNAL_SERVER_ERROR, None);
+            }
+        }
+    } else {
+        None
+    };
+    let mut response = Response::new(Body::from_stream(ReaderStream::new(file.take(length))));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type),
+    );
+    response.headers_mut().insert(header::CONTENT_LENGTH, content_length);
+    response.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    if let Some(content_range) = content_range {
+        response.headers_mut().insert(header::CONTENT_RANGE, content_range);
+    }
+    response
+}
+
+#[cfg(target_os = "linux")]
+fn local_video_error(status: StatusCode, size: Option<u64>) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    response.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    if let Some(size) = size {
+        if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
+            response.headers_mut().insert(header::CONTENT_RANGE, value);
+        }
+    }
+    response
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_byte_range(value: &str, size: u64) -> Option<(u64, u64)> {
+    let range = value.trim().strip_prefix("bytes=")?;
+    if range.contains(',') || size == 0 {
+        return None;
+    }
+    let (start, end) = range.split_once('-')?;
+    if start.is_empty() {
+        let suffix_length = end.parse::<u64>().ok()?;
+        if suffix_length == 0 {
+            return None;
+        }
+        let length = suffix_length.min(size);
+        return Some((size - length, length));
+    }
+
+    let start = start.parse::<u64>().ok()?;
+    if start >= size {
+        return None;
+    }
+    let end = if end.is_empty() { size - 1 } else { end.parse::<u64>().ok()?.min(size - 1) };
+    if end < start {
+        return None;
+    }
+    Some((start, end - start + 1))
 }
 
 // ── Serialisable response types ───────────────────────────────────────────────
@@ -552,8 +771,9 @@ async fn select_video_file(app: AppHandle) -> Option<String> {
 }
 
 #[tauri::command]
-fn allow_video_file(app: AppHandle, path: String) -> Result<(), String> {
-    let path = std::path::Path::new(&path);
+fn get_video_source(app: AppHandle, path: String) -> Result<String, String> {
+    let path = fs::canonicalize(&path)
+        .map_err(|error| format!("Video file not found or not accessible: {error}"))?;
     if !path.is_file() {
         return Err(format!("Video file not found or not accessible: {}", path.display()));
     }
@@ -561,7 +781,16 @@ fn allow_video_file(app: AppHandle, path: String) -> Result<(), String> {
     if !VIDEO_EXTS.contains(&extension.as_str()) {
         return Err("Unsupported video file type.".into());
     }
-    app.asset_protocol_scope().allow_file(path).map_err(|e| e.to_string())
+    #[cfg(target_os = "linux")]
+    {
+        app.state::<LocalVideoServer>().register(path)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        app.asset_protocol_scope().allow_file(&path).map_err(|error| error.to_string())?;
+        Ok(path.to_string_lossy().into_owned())
+    }
 }
 
 #[tauri::command]
@@ -1015,6 +1244,9 @@ pub fn run() {
             widget_mode_active: AtomicBool::new(false),
         })
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            app.manage(start_local_video_server()?);
+
             // Restore persisted tokens
             let saved = load_tokens(app.handle());
             *app.state::<AppState>().tokens.lock().unwrap() = saved;
@@ -1141,7 +1373,7 @@ pub fn run() {
             minimize_window,
             close_app,
             select_video_file,
-            allow_video_file,
+            get_video_source,
             select_video_folder,
             get_folder_videos,
             get_folder_photos,
@@ -1160,4 +1392,26 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("tauri app failed");
+}
+
+#[cfg(test)]
+mod local_video_server_tests {
+    use super::parse_byte_range;
+
+    #[test]
+    fn parses_closed_open_ended_and_suffix_ranges() {
+        assert_eq!(parse_byte_range("bytes=2-5", 10), Some((2, 4)));
+        assert_eq!(parse_byte_range("bytes=7-", 10), Some((7, 3)));
+        assert_eq!(parse_byte_range("bytes=-4", 10), Some((6, 4)));
+        assert_eq!(parse_byte_range("bytes=-20", 10), Some((0, 10)));
+    }
+
+    #[test]
+    fn rejects_invalid_and_unsatisfiable_ranges() {
+        assert_eq!(parse_byte_range("bytes=10-", 10), None);
+        assert_eq!(parse_byte_range("bytes=4-2", 10), None);
+        assert_eq!(parse_byte_range("bytes=-0", 10), None);
+        assert_eq!(parse_byte_range("bytes=0-1,4-5", 10), None);
+        assert_eq!(parse_byte_range("bytes=0-", 0), None);
+    }
 }

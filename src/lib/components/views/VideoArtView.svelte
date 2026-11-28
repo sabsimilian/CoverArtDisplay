@@ -1,6 +1,6 @@
 <script lang="ts">
   import { standby } from "$lib/state/standby.svelte";
-  import { appApi, toMediaUrl } from "$lib/tauri/api";
+  import { appApi, toLocalVideoPath, toMediaUrl } from "$lib/tauri/api";
 
   let videoEl: HTMLVideoElement | undefined = $state();
   let playbackError = $state<string | null>(null);
@@ -14,9 +14,13 @@
     playbackError = null;
     void (async () => {
       try {
-        if (!/^(https?:\/\/|asset:\/\/)/i.test(url)) await appApi.allowVideoFile(url);
+        const isRemoteUrl = /^https?:\/\//i.test(url)
+          && !/^https?:\/\/asset\.localhost(?:\/|$)/i.test(url);
+        const source = isRemoteUrl
+          ? url
+          : await appApi.getVideoSource(toLocalVideoPath(url));
         if (!active) return;
-        video.src = toMediaUrl(url);
+        video.src = /^https?:\/\//i.test(source) ? source : toMediaUrl(source);
         video.load();
         await video.play();
       } catch (error) {

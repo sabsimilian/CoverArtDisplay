@@ -15,13 +15,20 @@ import type {
   PhotosResult,
 } from "./types";
 
-// Local file paths (from folder scans / file pickers) need to go through
-// Tauri's asset:// protocol to be loadable as a <video>/<img> src. Network
-// URLs (Spotify's CDN cover art) pass through unchanged.
+// Local file paths used by images need Tauri's asset:// protocol.
+// Network URLs pass through unchanged.
 export function toMediaUrl(path: string): string {
   if (!path) return path;
   if (/^(https?:\/\/|asset:\/\/)/i.test(path)) return path;
   return convertFileSrc(path);
+}
+
+export function toLocalVideoPath(source: string): string {
+  if (!/^(asset:\/\/localhost\/|https?:\/\/asset\.localhost\/)/i.test(source)) return source;
+  const path = decodeURIComponent(new URL(source).pathname);
+  if (path.startsWith("//")) return path.slice(1);
+  if (/^\/[a-z]:[\\/]/i.test(path)) return path.slice(1);
+  return path;
 }
 
 export const spotifyApi = {
@@ -50,7 +57,7 @@ export const appApi = {
   closeApp: (): Promise<void> => invoke("close_app"),
 
   selectVideoFile: (): Promise<string | null> => invoke("select_video_file"),
-  allowVideoFile: (path: string): Promise<void> => invoke("allow_video_file", { path }),
+  getVideoSource: (path: string): Promise<string> => invoke("get_video_source", { path }),
   selectVideoFolder: (): Promise<string | null> => invoke("select_video_folder"),
 
   getFolderVideos: async (folderPath: string): Promise<VideosResult> => {
