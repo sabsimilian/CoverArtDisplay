@@ -4,13 +4,20 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag to add the Raspberry Pi package to"
+        required: true
+        default: "v0.2.0"
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build:
-    if: github.ref != 'refs/tags/v0.2.0-windows-fix'
+    if: github.event_name == 'push' && github.ref != 'refs/tags/v0.2.0-windows-fix'
     strategy:
       fail-fast: false
       matrix:
@@ -29,13 +36,15 @@ jobs:
           # the produced .deb/.AppImage broadly runnable.
           - platform: ubuntu-22.04
             args: ""
+          - platform: ubuntu-22.04-arm
+            args: "--bundles deb"
 
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux system dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-22.04' || matrix.platform == 'ubuntu-22.04-arm'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
@@ -77,6 +86,60 @@ jobs:
             src-tauri/target/**/bundle/**
             !src-tauri/target/**/bundle/**/*.map
           retention-days: 14
+
+  add-raspberry-pi-release:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
+            libgtk-3-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ubuntu-22.04-arm-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - run: npm ci
+
+      - name: Build Raspberry Pi Debian package
+        run: npm run tauri -- build --bundles deb
+
+      - name: Verify package architecture
+        id: package
+        run: |
+          deb="$(find src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -print -quit)"
+          if [ -z "$deb" ]; then
+            echo "No Debian package was produced." >&2
+            exit 1
+          fi
+          architecture="$(dpkg-deb -f "$deb" Architecture)"
+          if [ "$architecture" != "arm64" ]; then
+            echo "Expected an arm64 package, got '$architecture'." >&2
+            exit 1
+          fi
+          echo "path=$deb" >> "$GITHUB_OUTPUT"
+
+      - name: Upload package to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: gh release upload "$RELEASE_TAG" "${{ steps.package.outputs.path }}" --clobber
 
   replace-windows-release:
     if: github.ref == 'refs/tags/v0.2.0-windows-fix'
