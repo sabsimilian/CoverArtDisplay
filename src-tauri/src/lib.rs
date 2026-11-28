@@ -552,6 +552,19 @@ async fn select_video_file(app: AppHandle) -> Option<String> {
 }
 
 #[tauri::command]
+fn allow_video_file(app: AppHandle, path: String) -> Result<(), String> {
+    let path = std::path::Path::new(&path);
+    if !path.is_file() {
+        return Err(format!("Video file not found or not accessible: {}", path.display()));
+    }
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if !VIDEO_EXTS.contains(&extension.as_str()) {
+        return Err("Unsupported video file type.".into());
+    }
+    app.asset_protocol_scope().allow_file(path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn select_video_folder(app: AppHandle) -> Option<String> {
     use tauri_plugin_dialog::{DialogExt, FilePath};
     use tokio::sync::oneshot;
@@ -1128,6 +1141,7 @@ pub fn run() {
             minimize_window,
             close_app,
             select_video_file,
+            allow_video_file,
             select_video_folder,
             get_folder_videos,
             get_folder_photos,

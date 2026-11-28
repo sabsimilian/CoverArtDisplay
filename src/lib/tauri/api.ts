@@ -20,7 +20,7 @@ import type {
 // URLs (Spotify's CDN cover art) pass through unchanged.
 export function toMediaUrl(path: string): string {
   if (!path) return path;
-  if (path.startsWith("http://") || path.startsWith("https://")) return path;
+  if (/^(https?:\/\/|asset:\/\/)/i.test(path)) return path;
   return convertFileSrc(path);
 }
 
@@ -50,11 +50,11 @@ export const appApi = {
   closeApp: (): Promise<void> => invoke("close_app"),
 
   selectVideoFile: (): Promise<string | null> => invoke("select_video_file"),
+  allowVideoFile: (path: string): Promise<void> => invoke("allow_video_file", { path }),
   selectVideoFolder: (): Promise<string | null> => invoke("select_video_folder"),
 
   getFolderVideos: async (folderPath: string): Promise<VideosResult> => {
-    const result = await invoke<VideosResult>("get_folder_videos", { folderPath });
-    return { ...result, videos: result.videos.map(toMediaUrl) };
+    return invoke<VideosResult>("get_folder_videos", { folderPath });
   },
   getFolderPhotos: async (folderPath: string): Promise<PhotosResult> => {
     const result = await invoke<PhotosResult>("get_folder_photos", { folderPath });
