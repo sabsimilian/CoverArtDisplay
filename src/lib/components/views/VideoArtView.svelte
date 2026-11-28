@@ -1,12 +1,13 @@
 <script lang="ts">
   import { standby } from "$lib/state/standby.svelte";
+  import { toMediaUrl } from "$lib/tauri/api";
 
   let videoEl: HTMLVideoElement | undefined = $state();
 
   $effect(() => {
     const url = standby.currentVideoUrl;
     if (videoEl && url) {
-      videoEl.src = url;
+      videoEl.src = toMediaUrl(url);
       videoEl.load();
       videoEl.play().catch(() => {
         // Autoplay can be blocked in some environments — not fatal, just leaves

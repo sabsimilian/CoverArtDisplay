@@ -18,7 +18,7 @@ import type {
 // Local file paths (from folder scans / file pickers) need to go through
 // Tauri's asset:// protocol to be loadable as a <video>/<img> src. Network
 // URLs (Spotify's CDN cover art) pass through unchanged.
-function toMediaUrl(path: string): string {
+export function toMediaUrl(path: string): string {
   if (!path) return path;
   if (path.startsWith("http://") || path.startsWith("https://")) return path;
   return convertFileSrc(path);

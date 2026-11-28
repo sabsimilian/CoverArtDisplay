@@ -11,6 +11,11 @@ on:
         required: true
         default: "v0.2.0"
         type: string
+      source_ref:
+        description: "Branch or tag containing the source to build"
+        required: true
+        default: "master"
+        type: string
 
 permissions:
   contents: write
@@ -93,7 +98,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_tag }}
+          ref: ${{ inputs.source_ref }}
 
       - name: Install Linux system dependencies
         run: |
